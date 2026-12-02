@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Lantern Catcher — one prompt, one game</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #0b0b1e; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas { display: block; touch-action: none; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1080" height="1920"></canvas></div>
+<script>
+'use strict';
+/*
+ * LANTERN CATCHER — built from one prompt:
+ * "Build a tiny browser game in one HTML file: a night sky over a river,
+ *  glowing paper lanterns drift down, move a basket with arrow keys or mouse
+ *  to catch them — +10 each, golden lanterns +25, avoid firecrackers that
+ *  cost a life, 3 lives, 60 seconds, combo bonus, score on screen.
+ *  One file, glowing, calm, fun."
+ *
+ * Vanilla JS, no dependencies. Seeded RNG (mulberry32) + fixed 60 Hz steps,
+ * so the same seed and the same inputs always play the same game.
+ */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = 1080, H = 1920;
+const GROUND_Y = 1720;          // top of the river bank / basket line
+const BASKET_W = 260, BASKET_H = 110;
+const ROUND_LEN = 60;           // seconds
+const DT = 1 / 60;
+
+// --- seeded RNG -----------------------------------------------------------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// --- game state -----------------------------------------------------------
+let rng = mulberry32(7);
+let phase = 'menu';             // 'menu' | 'playing' | 'over'
+let basketX = W / 2;
+let basketTarget = W / 2;       // mouse / touch target
+let keys = { left: false, right: false };
+let lanterns = [];              // {x, y, vy, sway, swayPhase, kind, r, caught}
+let particles = [];             // {x, y, vx, vy, life, maxLife, color, size}
+let stars = [];
+let score = 0, combo = 0, bestCombo = 0, lives = 3;
+let caught = 0, missed = 0, golden = 0;
+let timeLeft = ROUND_LEN;
+let elapsed = 0;                // seconds since round start
+let spawnTimer = 0;
+let spawnCount = 0;
+let halted = false;             // stops the rAF loop for deterministic stepping
+let autoplay = false;
+let floaters = [];              // {x, y, text, life, color}
+let best = 0;
+try { best = Number(localStorage.getItem('lantern-catcher-best') || 0) || 0; } catch (e) { best = 0; }
+
+function resetStars(seed) {
+  const r = mulberry32(seed ^ 0x9e3779b9);
+  stars = [];
+  for (let i = 0; i < 130; i++) {
+    stars.push({ x: r() * W, y: r() * 1150, r: 0.8 + r() * 2.2, tw: r() * Math.PI * 2, sp: 0.4 + r() * 1.4 });
+  }
+}
+resetStars(7);
+
+function startRound(seed) {
+  rng = mulberry32(seed >>> 0);
+  phase = 'playing';
+  basketX = W / 2; basketTarget = W / 2;
+  lanterns = []; particles = []; floaters = [];
+  score = 0; combo = 0; bestCombo = 0; lives = 3;
+  caught = 0; missed = 0; golden = 0;
+  timeLeft = ROUND_LEN; elapsed = 0; spawnTimer = 0.4; spawnCount = 0;
+  resetStars(seed >>> 0);
+}
+
+function spawnLantern() {
+  spawnCount++;
+  const roll = rng();
+  let kind = 'paper';
+  if (roll < 0.10) kind = 'golden';
+  else if (roll < 0.28) kind = 'cracker';
+  const x = 70 + rng() * (W - 140);
+  const base = kind === 'golden' ? 150 : kind === 'cracker' ? 205 : 175;
+  lanterns.push({
+    x, y: -90,
+    vy: base + rng() * 70,
+    sway: 22 + rng() * 30,
+    swayPhase: rng() * Math.PI * 2,
+    kind,
+    r: kind === 'golden' ? 46 : 52,
+    born: elapsed,
+  });
+}
+
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rng() * Math.PI * 2;
+    const s = speed * (0.3 + rng() * 0.7);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s - 60, life: 0.7, maxLife: 0.7, color, size: 3 + rng() * 5 });
+  }
+}
+
+function addFloater(x, y, text, color) {
+  floaters.push({ x, y, text, life: 1.1, color });
+}
+
+// --- update (fixed step, deterministic) ------------------------------------
+function step(dir) {
+  if (phase !== 'playing') return;
+  elapsed += DT;
+  timeLeft = Math.max(0, ROUND_LEN - elapsed);
+
+  // basket movement: keyboard dir (-1/0/1) or autoplay / mouse target
+  const SPEED = 980;
+  if (autoplay) {
+    const target = pickAutoplayTarget();
+    if (target !== null) {
+      const dx = target - basketX;
+      basketX += Math.max(-SPEED * DT, Math.min(SPEED * DT, dx));
+    }
+  } else if (dir !== 0) {
+    basketX += dir * SPEED * DT;
+  } else if (keys.left || keys.right) {
+    basketX += ((keys.right ? 1 : 0) - (keys.left ? 1 : 0)) * SPEED * DT;
+  } else {
+    const dx = basketTarget - basketX;
+    basketX += Math.max(-SPEED * DT, Math.min(SPEED * DT, dx * 0.35));
+  }
+  basketX = Math.max(BASKET_W / 2 + 8, Math.min(W - BASKET_W / 2 - 8, basketX));
+
+  // spawn: interval shrinks as the round goes on (0.85s -> 0.5s)
+  spawnTimer -= DT;
+  if (spawnTimer <= 0) {
+    spawnLantern();
+    const interval = 0.85 - Math.min(0.35, elapsed * 0.006);
+    spawnTimer = interval * (0.8 + rng() * 0.4);
+  }
+
+  // lanterns fall, sway, get caught or hit the river
+  const catchY = GROUND_Y - 40;
+  for (let i = lanterns.length - 1; i >= 0; i--) {
+    const L = lanterns[i];
+    L.y += L.vy * DT;
+    L.x += Math.sin(elapsed * 1.6 + L.swayPhase) * L.sway * DT;
+    const inBasket = Math.abs(L.x - basketX) < BASKET_W / 2 + 10 && L.y > catchY - 30 && L.y < catchY + 90;
+    if (inBasket) {
+      lanterns.splice(i, 1);
+      if (L.kind === 'cracker') {
+        lives -= 1;
+        combo = 0;
+        burst(L.x, L.y, '#ff5a3c', 26, 420);
+        addFloater(basketX, GROUND_Y - 190, 'BOOM! -1 LIFE', '#ff6b5e');
+        if (lives <= 0) { endRound(); return; }
+      } else {
+        caught++;
+        combo++;
+        if (combo > bestCombo) bestCombo = combo;
+        const pts = (L.kind === 'golden' ? 25 : 10) + 2 * Math.min(combo, 12);
+        score += pts;
+        if (L.kind === 'golden') { golden++; burst(L.x, L.y, '#ffd94a', 22, 300); }
+        else burst(L.x, L.y, '#ff9d5c', 12, 200);
+        addFloater(L.x, L.y - 40, '+' + pts, L.kind === 'golden' ? '#ffd94a' : '#ffffff');
+      }
+      continue;
+    }
+    if (L.y > H - 130) {
+      lanterns.splice(i, 1);
+      if (L.kind !== 'cracker') {
+        missed++;
+        combo = 0;
+        burst(L.x, H - 150, '#7fa8ff', 10, 160);
+      }
+    }
+  }
+
+  // particles + floaters
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.life -= DT; p.x += p.vx * DT; p.y += p.vy * DT; p.vy += 300 * DT;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floaters.length - 1; i >= 0; i--) {
+    const f = floaters[i];
+    f.life -= DT; f.y -= 55 * DT;
+    if (f.life <= 0) floaters.splice(i, 1);
+  }
+
+  if (timeLeft <= 0) endRound();
+}
+
+function pickAutoplayTarget() {
+  // Chase the lowest non-cracker lantern; dodge a cracker directly overhead.
+  let bestL = null;
+  for (const L of lanterns) {
+    if (L.kind === 'cracker') continue;
+    if (!bestL || L.y > bestL.y) bestL = L;
+  }
+  for (const L of lanterns) {
+    if (L.kind === 'cracker' && L.y > 500 && Math.abs(L.x - basketX) < 190) {
+      return basketX + (L.x > basketX ? -320 : 320);
+    }
+  }
+  return bestL ? bestL.x : null;
+}
+
+function endRound() {
+  phase = 'over';
+  if (score > best) {
+    best = score;
+    try { localStorage.setItem('lantern-catcher-best', String(best)); } catch (e) {}
+  }
+  burst(basketX, GROUND_Y - 60, '#ffd94a', 40, 380);
+}
+
+// --- deterministic state hash (FNV-1a over rounded state) -------------------
+function hashState() {
+  let h = 0x811c9dc5;
+  const mix = (n) => {
+    h ^= (n | 0) & 0xff; h = Math.imul(h, 0x01000193);
+    h ^= ((n | 0) >> 8) & 0xff; h = Math.imul(h, 0x01000193);
+  };
+  mix(Math.round(basketX * 100)); mix(score); mix(lives); mix(combo);
+  mix(caught); mix(missed); mix(golden); mix(Math.round(timeLeft * 1000));
+  mix(lanterns.length);
+  for (const L of lanterns) {
+    mix(Math.round(L.x * 10)); mix(Math.round(L.y * 10));
+    mix(L.kind === 'golden' ? 2 : L.kind === 'cracker' ? 3 : 1);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+function state() {
+  return {
+    phase, score, lives, combo, bestCombo, caught, missed, golden,
+    timeLeft: Math.round(timeLeft * 100) / 100,
+    lanterns: lanterns.length, basketX: Math.round(basketX),
+    best, hash: hashState(),
+  };
+}
+
+// --- drawing ----------------------------------------------------------------
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#0b0b26');
+  g.addColorStop(0.45, '#1b1445');
+  g.addColorStop(0.72, '#3d1c56');
+  g.addColorStop(1, '#120e2a');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // stars (twinkle from seeded table)
+  for (const s of stars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(elapsed * s.sp + s.tw));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // moon + glow
+  const mx = 860, my = 220;
+  const mg = ctx.createRadialGradient(mx, my, 20, mx, my, 190);
+  mg.addColorStop(0, 'rgba(255,244,200,0.55)');
+  mg.addColorStop(1, 'rgba(255,244,200,0)');
+  ctx.fillStyle = mg;
+  ctx.beginPath(); ctx.arc(mx, my, 190, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff3c4';
+  ctx.beginPath(); ctx.arc(mx, my, 92, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(214,190,140,0.5)';
+  ctx.beginPath(); ctx.arc(mx - 28, my - 18, 16, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx + 24, my + 26, 11, 0, Math.PI * 2); ctx.fill();
+
+  // distant rooftops silhouette
+  ctx.fillStyle = '#140f30';
+  ctx.beginPath();
+  ctx.moveTo(0, 1560);
+  ctx.lineTo(0, 1420); ctx.lineTo(150, 1420); ctx.lineTo(150, 1360); ctx.lineTo(330, 1360);
+  ctx.lineTo(330, 1450); ctx.lineTo(560, 1450); ctx.lineTo(560, 1380); ctx.lineTo(760, 1380);
+  ctx.lineTo(760, 1470); ctx.lineTo(930, 1470); ctx.lineTo(930, 1410); ctx.lineTo(1080, 1410);
+  ctx.lineTo(1080, 1560); ctx.closePath(); ctx.fill();
+  // lit windows
+  ctx.fillStyle = 'rgba(255,214,120,0.85)';
+  const winRng = mulberry32(1234);
+  for (let i = 0; i < 26; i++) {
+    const wx = 30 + winRng() * 1020, wy = 1390 + winRng() * 120;
+    ctx.fillRect(wx, wy, 16, 22);
+  }
+}
+
+function drawRiver() {
+  // river band at the bottom
+  const g = ctx.createLinearGradient(0, 1560, 0, H);
+  g.addColorStop(0, '#241b4d');
+  g.addColorStop(1, '#0e0a24');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 1560, W, H - 1560);
+  // shimmering reflections
+  for (let i = 0; i < 26; i++) {
+    const rx = ((i * 173 + elapsed * 24) % (W + 120)) - 60;
+    const ry = 1600 + (i * 47) % 280;
+    ctx.globalAlpha = 0.10 + 0.08 * Math.sin(elapsed * 2 + i);
+    ctx.fillStyle = i % 3 === 0 ? '#ffd94a' : '#ff9d5c';
+    ctx.fillRect(rx, ry, 60 + (i % 4) * 18, 5);
+  }
+  ctx.globalAlpha = 1;
+  // bank line
+  ctx.fillStyle = '#0a0718';
+  ctx.fillRect(0, 1552, W, 10);
+}
+
+function drawLantern(L) {
+  const x = L.x, y = L.y;
+  const glowR = L.r * 2.6;
+  const col = L.kind === 'golden' ? '255,217,74' : L.kind === 'cracker' ? '255,90,60' : '255,157,92';
+  const gg = ctx.createRadialGradient(x, y, 4, x, y, glowR);
+  gg.addColorStop(0, `rgba(${col},0.55)`);
+  gg.addColorStop(1, `rgba(${col},0)`);
+  ctx.fillStyle = gg;
+  ctx.beginPath(); ctx.arc(x, y, glowR, 0, Math.PI * 2); ctx.fill();
+
+  if (L.kind === 'cracker') {
+    // firecracker: dark red cylinder with sparking fuse
+    ctx.fillStyle = '#8f1d1d';
+    roundRect(x - 30, y - 44, 60, 88, 12); ctx.fill();
+    ctx.fillStyle = '#c22a2a';
+    ctx.fillRect(x - 30, y - 20, 60, 10);
+    ctx.fillRect(x - 30, y + 8, 60, 10);
+    ctx.strokeStyle = '#e8d27a'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(x, y - 44); ctx.quadraticCurveTo(x + 14, y - 66, x + 4, y - 74); ctx.stroke();
+    const sp = 0.5 + 0.5 * Math.sin(elapsed * 22 + L.swayPhase);
+    ctx.fillStyle = `rgba(255,220,90,${sp})`;
+    ctx.beginPath(); ctx.arc(x + 4, y - 76, 7 + sp * 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 34px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('!', x, y + 2);
+    return;
+  }
+
+  // paper lantern: glowing rounded body, ribs, tassel
+  const w = L.r * 1.5, h = L.r * 1.9;
+  const body = ctx.createRadialGradient(x - w * 0.2, y - h * 0.25, 6, x, y, w);
+  if (L.kind === 'golden') {
+    body.addColorStop(0, '#fff3b0'); body.addColorStop(0.55, '#ffd94a'); body.addColorStop(1, '#e8a91c');
+  } else {
+    body.addColorStop(0, '#ffe3c2'); body.addColorStop(0.55, '#ff9d5c'); body.addColorStop(1, '#e85d3d');
+  }
+  ctx.fillStyle = body;
+  ctx.beginPath(); ctx.ellipse(x, y, w / 2, h / 2, 0, 0, Math.PI * 2); ctx.fill();
+  // ribs
+  ctx.strokeStyle = 'rgba(120,40,20,0.35)'; ctx.lineWidth = 3;
+  for (const off of [-0.28, -0.14, 0, 0.14, 0.28]) {
+    ctx.beginPath();
+    ctx.ellipse(x, y, (w / 2) * Math.abs(Math.cos(off * 2.4)), h / 2, 0, -Math.PI / 2.4, Math.PI / 2.4);
+    ctx.stroke();
+  }
+  // caps + tassel
+  ctx.fillStyle = L.kind === 'golden' ? '#b8860b' : '#a33c22';
+  ctx.fillRect(x - 16, y - h / 2 - 6, 32, 12);
+  ctx.fillRect(x - 16, y + h / 2 - 6, 32, 12);
+  ctx.strokeStyle = '#ffd94a'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.moveTo(x, y + h / 2 + 6);
+  ctx.quadraticCurveTo(x + 8, y + h / 2 + 34, x - 2, y + h / 2 + 52); ctx.stroke();
+  if (L.kind === 'golden') {
+    ctx.fillStyle = '#fff8d0';
+    ctx.font = 'bold 30px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('★', x, y);
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBasket() {
+  const x = basketX, y = GROUND_Y;
+  // soft shadow on the bank
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(x, y + BASKET_H / 2 + 8, BASKET_W / 2, 16, 0, 0, Math.PI * 2); ctx.fill();
+  // woven basket: trapezoid with weave stripes
+  const topW = BASKET_W, botW = BASKET_W * 0.72, h = BASKET_H;
+  const g = ctx.createLinearGradient(x - topW / 2, y - h / 2, x + topW / 2, y - h / 2);
+  g.addColorStop(0, '#8a5a2b'); g.addColorStop(0.5, '#c08a4a'); g.addColorStop(1, '#8a5a2b');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.moveTo(x - topW / 2, y - h / 2);
+  ctx.lineTo(x + topW / 2, y - h / 2);
+  ctx.lineTo(x + botW / 2, y + h / 2);
+  ctx.lineTo(x - botW / 2, y + h / 2);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(60,30,8,0.55)'; ctx.lineWidth = 5;
+  for (let i = 1; i <= 3; i++) {
+    const yy = y - h / 2 + (h / 4) * i;
+    const half = (topW / 2) - ((topW - botW) / 2) * (i / 4);
+    ctx.beginPath(); ctx.moveTo(x - half, yy); ctx.lineTo(x + half, yy); ctx.stroke();
+  }
+  // rim
+  ctx.fillStyle = '#6e451f';
+  roundRect(x - topW / 2 - 8, y - h / 2 - 12, topW + 16, 22, 10); ctx.fill();
+  ctx.fillStyle = '#ffd94a';
+  ctx.beginPath(); ctx.arc(x - topW / 2 + 14, y - h / 2 - 1, 7, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(x + topW / 2 - 14, y - h / 2 - 1, 7, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawHUD() {
+  // top bar
+  ctx.fillStyle = 'rgba(10,8,28,0.55)';
+  roundRect(36, 36, W - 72, 150, 26); ctx.fill();
+  ctx.textBaseline = 'middle';
+  // score
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 64px sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('SCORE  ' + score, 70, 96);
+  // lives
+  ctx.textAlign = 'right';
+  let hearts = '';
+  for (let i = 0; i < 3; i++) hearts += i < lives ? '♥' : '♡';
+  ctx.fillStyle = '#ff6b8a';
+  ctx.font = 'bold 58px sans-serif';
+  ctx.fillText(hearts, W - 70, 92);
+  // timer
+  ctx.fillStyle = timeLeft <= 10 ? '#ff6b5e' : '#cfe0ff';
+  ctx.font = 'bold 52px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(Math.ceil(timeLeft) + 's', W / 2, 158);
+  // combo
+  if (combo >= 3) {
+    ctx.fillStyle = '#ffd94a';
+    ctx.font = 'bold 46px sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('COMBO x' + combo, 70, 158);
+  }
+  // best
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.font = '28px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('BEST ' + best, W - 70, 158);
+}
+
+function drawFloaters() {
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const f of floaters) {
+    ctx.globalAlpha = Math.min(1, f.life);
+    ctx.fillStyle = f.color;
+    ctx.font = 'bold 52px sans-serif';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawMenu() {
+  ctx.fillStyle = 'rgba(8,6,24,0.45)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffd94a';
+  ctx.font = 'bold 120px sans-serif';
+  ctx.fillText('🏮', W / 2, 470);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 110px sans-serif';
+  ctx.fillText('LANTERN', W / 2, 640);
+  ctx.fillText('CATCHER', W / 2, 770);
+  ctx.fillStyle = '#cfe0ff';
+  ctx.font = '44px sans-serif';
+  ctx.fillText('Catch the lanterns. Dodge the', W / 2, 960);
+  ctx.fillText('firecrackers. 60 seconds.', W / 2, 1024);
+  ctx.fillStyle = '#ffd94a';
+  ctx.font = 'bold 44px sans-serif';
+  ctx.fillText('🏮 +10    ★ +25    🧨 −1 life', W / 2, 1140);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 54px sans-serif';
+  const pulse = 0.7 + 0.3 * Math.sin(elapsed * 3 + 40);
+  ctx.globalAlpha = pulse;
+  ctx.fillText('TAP OR PRESS SPACE TO PLAY', W / 2, 1330);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.font = '36px sans-serif';
+  ctx.fillText('← → move  ·  mouse / touch works too', W / 2, 1420);
+  if (best > 0) {
+    ctx.fillStyle = '#ffd94a';
+    ctx.font = 'bold 40px sans-serif';
+    ctx.fillText('BEST  ' + best, W / 2, 1510);
+  }
+}
+
+function drawOver() {
+  ctx.fillStyle = 'rgba(8,6,24,0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 104px sans-serif';
+  ctx.fillText('TIME’S UP!', W / 2, 620);
+  ctx.fillStyle = '#ffd94a';
+  ctx.font = 'bold 150px sans-serif';
+  ctx.fillText(String(score), W / 2, 800);
+  ctx.fillStyle = '#cfe0ff';
+  ctx.font = '44px sans-serif';
+  ctx.fillText(`caught ${caught}  ·  golden ${golden}  ·  missed ${missed}`, W / 2, 950);
+  ctx.fillText('best combo x' + bestCombo + '   ·   best ' + best, W / 2, 1020);
+  if (score >= best && score > 0) {
+    ctx.fillStyle = '#ffd94a';
+    ctx.font = 'bold 48px sans-serif';
+    ctx.fillText('★ NEW BEST! ★', W / 2, 1120);
+  }
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 54px sans-serif';
+  const pulse = 0.7 + 0.3 * Math.sin(elapsed * 3);
+  ctx.globalAlpha = pulse;
+  ctx.fillText('PRESS R TO PLAY AGAIN', W / 2, 1300);
+  ctx.globalAlpha = 1;
+}
+
+function render() {
+  ctx.clearRect(0, 0, W, H);
+  drawSky();
+  drawRiver();
+  for (const L of lanterns) drawLantern(L);
+  drawParticles();
+  drawBasket();
+  drawFloaters();
+  drawHUD();
+  if (phase === 'menu') drawMenu();
+  if (phase === 'over') drawOver();
+}
+
+// --- input ------------------------------------------------------------------
+function pointerX(clientX) {
+  const r = canvas.getBoundingClientRect();
+  return ((clientX - r.left) / r.width) * W;
+}
+canvas.addEventListener('pointermove', (e) => { basketTarget = pointerX(e.clientX); });
+canvas.addEventListener('pointerdown', (e) => {
+  basketTarget = pointerX(e.clientX);
+  if (phase === 'menu') startRound(7);
+  else if (phase === 'over') startRound((Date.now() % 100000) | 0);
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowLeft') { keys.left = true; e.preventDefault(); }
+  if (e.key === 'ArrowRight') { keys.right = true; e.preventDefault(); }
+  if (e.key === ' ' || e.key === 'Enter') {
+    if (phase === 'menu') startRound(7);
+    else if (phase === 'over') startRound((Date.now() % 100000) | 0);
+    e.preventDefault();
+  }
+  if (e.key === 'r' || e.key === 'R') {
+    if (phase === 'over') startRound((Date.now() % 100000) | 0);
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (e.key === 'ArrowLeft') keys.left = false;
+  if (e.key === 'ArrowRight') keys.right = false;
+});
+
+// --- main loop ----------------------------------------------------------------
+let last = 0, acc = 0;
+function loop(ts) {
+  if (halted) return;
+  requestAnimationFrame(loop);
+  if (!last) last = ts;
+  let dt = (ts - last) / 1000;
+  last = ts;
+  if (dt > 0.25) dt = 0.25;
+  acc += dt;
+  let guard = 0;
+  while (acc >= DT && guard++ < 8) { step(0); acc -= DT; }
+  if (phase === 'menu' || phase === 'over') elapsed += dt;
+  render();
+}
+requestAnimationFrame(loop);
+
+// --- hooks for playtest / recording (not part of the game UI) -----------------
+window.__start = (seed) => startRound(seed === undefined ? 7 : seed);
+window.__step = (dir) => step(dir);
+window.__hash = () => hashState();
+window.__state = () => state();
+window.__halt = (v) => { halted = !!v; if (v) cancelAnimationFrame(0); };
+window.__autoplay = (v) => { autoplay = !!v; };
+window.__debugTime = (s) => { timeLeft = s; elapsed = ROUND_LEN - s; };
+window.__phase = () => phase;
+</script>
+</body>
+</html>
